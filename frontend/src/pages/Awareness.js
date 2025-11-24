@@ -42,74 +42,154 @@ const extractSummary = (content, maxLength = 150) => {
 };
 
 const Awareness = () => {
+  // Static fallback news to show when live fetch fails
+  const STATIC_FALLBACK_NEWS = [
+    {
+      title: 'Conserving India\'s Biodiversity: Local Actions Matter',
+      url: 'https://example.com/conserve-local-actions',
+      source: 'BioShield',
+      date: '2025-11-24',
+      summary: 'Simple community-led efforts can make a measurable difference in protecting local species and habitats.'
+    },
+    {
+      title: 'Restoration Projects Gain Momentum in Western Ghats',
+      url: 'https://example.com/western-ghats-restoration',
+      source: 'BioShield',
+      date: '2025-11-20',
+      summary: 'Restoration initiatives targeting invasive species removal are showing early success in recovering native plants.'
+    },
+    {
+      title: 'Farmers Adopt Native Species to Support Pollinators',
+      url: 'https://example.com/native-pollinators',
+      source: 'BioShield',
+      date: '2025-11-18',
+      summary: 'Planting native hedgerows increases pollinator visits and improves crop resilience.'
+    }
+  ];
   const [newsArticles, setNewsArticles] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [debugInfo, setDebugInfo] = useState(null);
 
   useEffect(() => {
-    const fetchIBPNews = async () => {
+    const fetchNewsAll = async () => {
+      const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000';
+      setLoading(true);
+      setError(null);
+      const debug = { attempts: [] };
+
+      // 1) Try backend biodiversity-news endpoint first
       try {
-        setLoading(true);
-        setError(null);
-        
-        // Try fetching through backend proxy first (avoids CORS)
-        const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000';
-        let response;
-        let data;
-        
-        try {
-          // Try backend proxy first
-          response = await fetch(`${API_BASE_URL}/api/ibp-news`);
-          if (response.ok) {
-            data = await response.json();
-          } else {
-            throw new Error('Backend proxy failed');
+        const resp = await fetch(`${API_BASE_URL}/api/biodiversity-news`);
+        if (resp.ok) {
+          const payload = await resp.json();
+          const articles = (payload && payload.news) || [];
+          debug.attempts.push({ name: 'biodiversity-news', ok: true, status: resp.status, count: articles.length });
+          if (articles.length > 0) {
+            setNewsArticles(articles.slice(0, 9));
+            setDebugInfo(debug);
+            setLoading(false);
+            return;
           }
-        } catch (proxyError) {
-          // Fallback: try direct API call (may fail due to CORS)
-          console.log('Backend proxy unavailable, trying direct API...');
-          response = await fetch('https://indiabiodiversity.org/api/news/list', {
-            mode: 'cors',
-            headers: {
-              'Accept': 'application/json',
-            }
-          });
-          
-          if (!response.ok) {
-            throw new Error(`API returned ${response.status}`);
-          }
-          data = await response.json();
+        } else {
+          debug.attempts.push({ name: 'biodiversity-news', ok: false, status: resp.status, statusText: resp.statusText });
         }
-        
-        // Process the data - IBP API structure may vary, so we handle it safely
-        let articles = [];
-        if (Array.isArray(data)) {
-          articles = data;
-        } else if (data.data && Array.isArray(data.data)) {
-          articles = data.data;
-        } else if (data.results && Array.isArray(data.results)) {
-          articles = data.results;
-        } else if (data.news && Array.isArray(data.news)) {
-          articles = data.news;
-        }
-        
-        if (articles.length === 0) {
-          throw new Error('No articles found in API response');
-        }
-        
-        // Limit to first 9 articles for display
-        setNewsArticles(articles.slice(0, 9));
-        setError(null);
-      } catch (err) {
-        console.error('Error fetching IBP news:', err);
-        setError(`Unable to load news articles. ${err.message || 'Please ensure the backend is running and try again.'}`);
-        setNewsArticles([]);
-      } finally {
-        setLoading(false);
+      } catch (e) {
+        debug.attempts.push({ name: 'biodiversity-news', ok: false, error: String(e) });
+        console.debug('biodiversity-news backend unavailable:', e.message || e);
       }
+
+      // 2) Try existing IBP backend proxy (/api/ibp-news)
+      try {
+        const resp = await fetch(`${API_BASE_URL}/api/ibp-news`);
+        if (resp.ok) {
+          const data = await resp.json();
+          let articles = [];
+          if (Array.isArray(data)) articles = data;
+          else if (data.news && Array.isArray(data.news)) articles = data.news;
+          else if (data.data && Array.isArray(data.data)) articles = data.data;
+          else if (data.results && Array.isArray(data.results)) articles = data.results;
+
+          debug.attempts.push({ name: 'ibp-news', ok: true, status: resp.status, count: articles.length });
+          if (articles.length > 0) {
+            setNewsArticles(articles.slice(0, 9));
+            setDebugInfo(debug);
+            setLoading(false);
+            return;
+          }
+        } else {
+          debug.attempts.push({ name: 'ibp-news', ok: false, status: resp.status, statusText: resp.statusText });
+        }
+      } catch (e) {
+        debug.attempts.push({ name: 'ibp-news', ok: false, error: String(e) });
+        console.debug('/api/ibp-news proxy unavailable:', e.message || e);
+      }
+
+      // 3) Direct external fallback (may be blocked by CORS)
+      try {
+        const resp = await fetch('https://indiabiodiversity.org/api/news/list', { mode: 'cors', headers: { Accept: 'application/json' } });
+        if (resp.ok) {
+          const data = await resp.json();
+          let articles = [];
+          if (Array.isArray(data)) articles = data;
+          else if (data.data && Array.isArray(data.data)) articles = data.data;
+          else if (data.results && Array.isArray(data.results)) articles = data.results;
+          else if (data.news && Array.isArray(data.news)) articles = data.news;
+
+          debug.attempts.push({ name: 'direct-ibp', ok: true, status: resp.status, count: articles.length });
+          if (articles.length > 0) {
+            setNewsArticles(articles.slice(0, 9));
+            setDebugInfo(debug);
+            setLoading(false);
+            return;
+          }
+        } else {
+          debug.attempts.push({ name: 'direct-ibp', ok: false, status: resp.status, statusText: resp.statusText });
+        }
+      } catch (e) {
+        debug.attempts.push({ name: 'direct-ibp', ok: false, error: String(e) });
+        console.debug('Direct IBP fetch failed:', e.message || e);
+      }
+
+      // If all attempts failed
+      setDebugInfo(debug);
+      setError('Unable to load news articles. Failed to fetch — showing curated articles.');
+      // Show static curated fallback articles so the UI remains useful
+      setNewsArticles(STATIC_FALLBACK_NEWS.slice(0, 9));
+      setLoading(false);
     };
 
-    fetchIBPNews();
+    fetchNewsAll();
+  }, []);
+
+  // Safely load backend-served news script: fetch first and only evaluate if it's JS.
+  // This avoids the browser trying to parse an HTML response (which causes "Unexpected token '<'" errors)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const resp = await fetch('/static/js/news.js', { cache: 'no-cache' });
+        if (!resp.ok) return; // nothing to do
+        const ct = resp.headers.get('content-type') || '';
+        if (!ct.includes('javascript') && !ct.includes('text/plain')) {
+          // Not a JS file served by backend (likely the frontend dev server returned HTML)
+          return;
+        }
+        const code = await resp.text();
+        if (cancelled) return;
+        // Evaluate in global scope safely
+        const script = document.createElement('script');
+        script.type = 'text/javascript';
+        script.text = code;
+        document.body.appendChild(script);
+      } catch (err) {
+        // silent - avoid noisy errors in UI
+        console.debug('News script not loaded:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   return (
@@ -358,6 +438,9 @@ const Awareness = () => {
             )}
           </div>
         </section>
+
+        {/* Placeholder for backend-served Biodiversity News script to render into */}
+        <div id="news-section" style={{ marginTop: 18 }}></div>
 
         <div className="awareness-footer-quote">
           <p>"Protect biodiversity — one leaf at a time 🌍"</p>

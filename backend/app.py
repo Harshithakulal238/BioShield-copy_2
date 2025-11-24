@@ -13,6 +13,17 @@ from tensorflow.keras.applications.efficientnet import preprocess_input
 app = Flask(__name__)
 CORS(app)  # Enable CORS for all routes
 
+# Ensure reports directory exists
+REPORTS_DIR = os.path.join(os.path.dirname(__file__), 'reports')
+os.makedirs(REPORTS_DIR, exist_ok=True)
+REPORTS_FILE = os.path.join(REPORTS_DIR, 'reports.json')
+if not os.path.exists(REPORTS_FILE):
+    try:
+        with open(REPORTS_FILE, 'w', encoding='utf-8') as _f:
+            json.dump([], _f, ensure_ascii=False)
+    except Exception:
+        print('Failed to create reports file', Exception)
+
 # Configuration
 UPLOAD_FOLDER = "uploads"
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
@@ -159,7 +170,7 @@ def analyze_image(file):
         image_array = preprocess_image(file)
         species, confidence = run_inference(image_array)
 
-        THRESHOLD = 0.55
+        THRESHOLD = 0.90
         if confidence < THRESHOLD:
             # Save the uploaded file for auditing
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -278,28 +289,15 @@ def get_ibp_news():
 
         if resp.status_code != 200:
             print(f"[IBP] Non-200 status from IBP: {resp.status_code}")
-            return (
-                jsonify(
-                    {
-                        "error": "Failed to fetch news from India Biodiversity Portal.",
-                        "status_code": resp.status_code,
-                    }
-                ),
-                500,
-            )
+            # Return empty list rather than a 500 so frontend can continue with fallbacks
+            return jsonify({"news": []}), 200
 
         try:
             raw_data = resp.json()
         except Exception as e:
             print(f"[IBP] Failed to parse JSON from IBP: {e}")
-            return (
-                jsonify(
-                    {
-                        "error": "Invalid JSON received from India Biodiversity Portal.",
-                    }
-                ),
-                500,
-            )
+            # Return empty list to allow frontend fallbacks instead of erroring
+            return jsonify({"news": []}), 200
 
         items = []
         # IBP may wrap list in different keys; handle flexibly
@@ -361,6 +359,277 @@ def get_ibp_news():
             ),
             500,
         )
+
+
+# ------------------------- Biodiversity News API (Awareness) -------------------------
+import time
+import traceback
+
+def _ensure_news_cache():
+    cache_dir = os.path.join(os.path.dirname(__file__), "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, "news_cache.json")
+    if not os.path.exists(cache_path):
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"timestamp": 0, "data": []}, f, ensure_ascii=False)
+        except Exception:
+            print("Failed to create news cache file:", traceback.format_exc())
+    return cache_path
+
+
+def _read_news_cache():
+    try:
+        cache_path = _ensure_news_cache()
+        mtime = os.path.getmtime(cache_path)
+        # If cache file modified within 24 hours, return cached data
+        if time.time() - mtime < 24 * 60 * 60:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            data = payload.get("data", [])
+            # If cache exists but contains no items, treat it as stale so we attempt a fresh fetch
+            if isinstance(data, list) and len(data) == 0:
+                return None
+            return data
+    except Exception:
+        print("News cache read error:", traceback.format_exc())
+    return None
+
+
+def _write_news_cache(data):
+    try:
+        cache_path = _ensure_news_cache()
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump({"timestamp": int(time.time()), "data": data}, f, ensure_ascii=False)
+    except Exception:
+        print("News cache write error:", traceback.format_exc())
+
+
+def _normalize_article(title, url, source, date=None, summary=""):
+    return {
+        "title": title or "Untitled",
+        "url": url or "",
+        "source": source or "",
+        "date": date or "",
+        "summary": summary or "",
+    }
+
+
+def _fetch_from_newsapi(api_key, page_size=20):
+    try:
+        import requests as _requests
+
+        url = "https://newsapi.org/v2/top-headlines"
+        q = "biodiversity OR environment OR ecology OR conservation OR wildlife"
+        params = {
+            "q": q,
+            "language": "en",
+            "pageSize": page_size,
+            "country": "in",
+        }
+        headers = {"Authorization": api_key}
+        resp = _requests.get(url, params=params, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        articles = []
+        for a in data.get("articles", []):
+            title = a.get("title")
+            link = a.get("url")
+            source = (a.get("source") or {}).get("name", "NewsAPI")
+            date = a.get("publishedAt")
+            summary = a.get("description") or a.get("content") or ""
+            articles.append(_normalize_article(title, link, source, date, summary))
+        return articles
+    except Exception:
+        print("NewsAPI fetch error:", traceback.format_exc())
+        return None
+
+
+def _scrape_listing_for_links(listing_url, domain_filter=None, max_links=12):
+    try:
+        import requests as _requests
+        from bs4 import BeautifulSoup as _BS
+
+        resp = _requests.get(listing_url, timeout=10, headers={"User-Agent": "BioShieldBot/1.0"})
+        if resp.status_code != 200:
+            return []
+        soup = _BS(resp.text, "html.parser")
+        links = []
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            if href.startswith("/"):
+                href = _requests.compat.urljoin(listing_url, href)
+            if domain_filter and domain_filter not in href:
+                continue
+            if href and href not in links and href.startswith("http"):
+                links.append(href)
+            if len(links) >= max_links:
+                break
+        return links
+    except Exception:
+        print("Listing scrape error:", traceback.format_exc())
+        return []
+
+
+def _fetch_article_metadata(url):
+    try:
+        import requests as _requests
+        from bs4 import BeautifulSoup as _BS
+
+        resp = _requests.get(url, timeout=10, headers={"User-Agent": "BioShieldBot/1.0"})
+        if resp.status_code != 200:
+            return None
+        soup = _BS(resp.text, "html.parser")
+        title = ""
+        summary = ""
+        date = ""
+        og_title = soup.find("meta", property="og:title")
+        if og_title and og_title.get("content"):
+            title = og_title["content"].strip()
+        if not title and soup.title:
+            title = soup.title.string.strip()
+        og_desc = soup.find("meta", property="og:description") or soup.find("meta", attrs={"name": "description"})
+        if og_desc and og_desc.get("content"):
+            summary = og_desc["content"].strip()
+        if not summary:
+            p = soup.find("p")
+            if p and p.get_text(strip=True):
+                summary = p.get_text(strip=True)
+        pub = soup.find("meta", property="article:published_time") or soup.find("time")
+        if pub:
+            date = pub.get("content") or pub.get_text(strip=True) or ""
+        return {"title": title, "summary": summary, "date": date}
+    except Exception:
+        print("Article fetch error:", traceback.format_exc())
+        return None
+
+
+def _scrape_fallback():
+    collected = []
+    seen = set()
+    listing_sites = [
+        ("DownToEarth", "https://www.downtoearth.org.in/news/environment", "downtoearth.org.in"),
+        ("TheHindu", "https://www.thehindu.com/sci-tech/energy-and-environment/", "thehindu.com"),
+        ("MongabayIndia", "https://india.mongabay.com/", "india.mongabay.com"),
+    ]
+    for source_name, listing_url, domain in listing_sites:
+        try:
+            links = _scrape_listing_for_links(listing_url, domain_filter=domain, max_links=8)
+            for link in links:
+                if link in seen:
+                    continue
+                seen.add(link)
+                meta = _fetch_article_metadata(link)
+                if not meta:
+                    continue
+                article = _normalize_article(meta.get("title"), link, source_name, meta.get("date"), meta.get("summary"))
+                collected.append(article)
+                if len(collected) >= 20:
+                    break
+        except Exception:
+            print("Fallback site error:", traceback.format_exc())
+        if len(collected) >= 20:
+            break
+    return collected
+
+
+@app.route("/api/biodiversity-news", methods=["GET"])
+def get_biodiversity_news():
+    """
+    Returns latest biodiversity/environment news (India).
+    Priority:
+      1) NewsAPI.org (if NEWSAPI_KEY env var set)
+      2) Fallback web-scraping of selected Indian sites
+    Caches results in backend/cache/news_cache.json for 24 hours.
+    """
+    try:
+        cached = _read_news_cache()
+        if cached is not None:
+            return jsonify({"news": cached}), 200
+
+        api_key = os.environ.get("NEWSAPI_KEY", "").strip()
+        articles = None
+        if api_key:
+            articles = _fetch_from_newsapi(api_key)
+        if not articles:
+            articles = _scrape_fallback()
+
+        if not isinstance(articles, list):
+            articles = []
+        articles = articles[:20]
+
+        for a in articles:
+            if a.get("summary") and len(a["summary"]) > 220:
+                a["summary"] = a["summary"][:217].rstrip() + "..."
+
+        _write_news_cache(articles)
+        return jsonify({"news": articles}), 200
+    except Exception:
+        print("Unexpected error in /api/biodiversity-news:", traceback.format_exc())
+        return jsonify({"error": "Unable to fetch biodiversity news at this time."}), 500
+
+
+@app.route('/api/report', methods=['POST'])
+def submit_report():
+    """Accepts report form submissions and stores them in reports/reports.json.
+    Accepts multipart/form-data with optional 'image' file and fields: name, location, description.
+    Returns the stored report JSON on success.
+    """
+    try:
+        name = request.form.get('name', '').strip()
+        location = request.form.get('location', '').strip()
+        description = request.form.get('description', '').strip()
+
+        if not name or not location or not description:
+            return jsonify({'error': 'Missing required fields'}), 400
+
+        image_filename = None
+        if 'image' in request.files:
+            img = request.files['image']
+            if img and img.filename:
+                safe_name = secure_filename(img.filename)
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                image_filename = f"report_{timestamp}_{safe_name}"
+                save_path = os.path.join(UPLOAD_FOLDER, image_filename)
+                try:
+                    img.save(save_path)
+                except Exception as e:
+                    print('Failed to save report image:', e)
+                    image_filename = None
+
+        report_entry = {
+            'id': int(time.time() * 1000),
+            'timestamp': datetime.utcnow().isoformat() + 'Z',
+            'name': name,
+            'location': location,
+            'description': description,
+            'image': image_filename,
+        }
+
+        # Append to reports file
+        try:
+            # read-modify-write
+            with open(REPORTS_FILE, 'r', encoding='utf-8') as rf:
+                existing = json.load(rf)
+                if not isinstance(existing, list):
+                    existing = []
+        except Exception:
+            existing = []
+
+        existing.append(report_entry)
+        try:
+            with open(REPORTS_FILE, 'w', encoding='utf-8') as wf:
+                json.dump(existing, wf, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print('Failed to write report file:', e)
+            return jsonify({'error': 'Failed to save report'}), 500
+
+        return jsonify({'status': 'ok', 'report': report_entry}), 200
+    except Exception as e:
+        print('Unexpected error in /api/report:', e)
+        return jsonify({'error': 'Unexpected server error'}), 500
+
 
 if __name__ == "__main__":
     # Run on all interfaces, port 5000

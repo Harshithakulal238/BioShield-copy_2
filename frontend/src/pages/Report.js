@@ -31,12 +31,44 @@ const Report = () => {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    // Simulate form submission
-    setTimeout(() => {
-      setSubmitted(true);
-      setFormData({ name: '', location: '', description: '' });
-      setImage(null);
-    }, 500);
+    // Submit to backend /api/report
+    const submit = async () => {
+      try {
+        const API_BASE = process.env.REACT_APP_API_URL || 'http://localhost:5000';
+        const form = new FormData();
+        form.append('name', formData.name);
+        form.append('location', formData.location);
+        form.append('description', formData.description);
+        const fileInput = document.getElementById('image');
+        if (fileInput && fileInput.files && fileInput.files[0]) {
+          form.append('image', fileInput.files[0]);
+        }
+
+        const resp = await fetch(`${API_BASE}/api/report`, {
+          method: 'POST',
+          body: form,
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          console.error('Report submission failed', resp.status, text);
+          alert('Failed to submit report. Please try again later.');
+          return;
+        }
+        const payload = await resp.json();
+        if (payload && payload.status === 'ok') {
+          setSubmitted(true);
+          setFormData({ name: '', location: '', description: '' });
+          setImage(null);
+        } else {
+          alert('Failed to submit report. Please try again later.');
+        }
+      } catch (err) {
+        console.error('Report submission error', err);
+        alert('Failed to submit report. Please check your connection and try again.');
+      }
+    };
+
+    submit();
   };
 
   if (submitted) {
